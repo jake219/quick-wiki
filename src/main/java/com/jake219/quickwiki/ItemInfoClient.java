@@ -35,6 +35,176 @@ public class ItemInfoClient
     @Inject
     private Gson gson;
 
+    // ------------------------------------------------------------------------------------
+    // Response cache
+    //
+    // Every lookup used to go straight to the wiki, so opening the same page twice (or going
+    // Back) paid the full network cost again. All requests now go through a derived client
+    // whose interceptor keeps recent successful GET responses in memory for a short time.
+    // Wiki data barely changes minute to minute; prices get much shorter lifetimes.
+    // ------------------------------------------------------------------------------------
+
+    private static final int CACHE_MAX_ENTRIES = 600;
+    private static final long CACHE_MAX_BYTES = 24L * 1024 * 1024;
+    private static final long WIKI_TTL_MS = 30L * 60 * 1000;
+    private static final long PRICE_LATEST_TTL_MS = 60L * 1000;
+    private static final long PRICE_SERIES_TTL_MS = 5L * 60 * 1000;
+    private static final long PRICE_MAPPING_TTL_MS = 6L * 60 * 60 * 1000;
+
+    private static final class CachedBody
+    {
+        final byte[] bytes;
+        final okhttp3.MediaType type;
+        final long expiresAt;
+
+        CachedBody(byte[] bytes, okhttp3.MediaType type, long expiresAt)
+        {
+            this.bytes = bytes;
+            this.type = type;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private final java.util.LinkedHashMap<String, CachedBody> responseCache =
+            new java.util.LinkedHashMap<>(256, 0.75f, true);
+    private long responseCacheBytes = 0;
+    private volatile OkHttpClient cachingClient;
+
+    private OkHttpClient http()
+    {
+        OkHttpClient c = cachingClient;
+        if (c == null)
+        {
+            synchronized (this)
+            {
+                c = cachingClient;
+                if (c == null)
+                {
+                    c = okHttpClient.newBuilder()
+                            .addInterceptor(this::cacheIntercept)
+                            .build();
+                    cachingClient = c;
+                }
+            }
+        }
+        return c;
+    }
+
+    /** Drops everything cached. Called when the plugin shuts down. */
+    public void clearCache()
+    {
+        synchronized (responseCache)
+        {
+            responseCache.clear();
+            responseCacheBytes = 0;
+        }
+    }
+
+    private long ttlFor(HttpUrl url)
+    {
+        String host = url.host();
+        if (host.endsWith("prices.runescape.wiki"))
+        {
+            String path = url.encodedPath();
+            if (path.endsWith("/latest"))
+            {
+                return PRICE_LATEST_TTL_MS;
+            }
+            if (path.endsWith("/mapping"))
+            {
+                return PRICE_MAPPING_TTL_MS;
+            }
+            return PRICE_SERIES_TTL_MS;
+        }
+        if (host.endsWith("runescape.wiki"))
+        {
+            return WIKI_TTL_MS;
+        }
+        return 0;
+    }
+
+    private Response cacheIntercept(okhttp3.Interceptor.Chain chain) throws IOException
+    {
+        Request request = chain.request();
+        if (!"GET".equals(request.method()))
+        {
+            return chain.proceed(request);
+        }
+
+        long ttl = ttlFor(request.url());
+        if (ttl <= 0)
+        {
+            return chain.proceed(request);
+        }
+
+        String key = request.url().toString();
+        long now = System.currentTimeMillis();
+        CachedBody hit;
+        synchronized (responseCache)
+        {
+            hit = responseCache.get(key);
+            if (hit != null && hit.expiresAt < now)
+            {
+                responseCache.remove(key);
+                responseCacheBytes -= hit.bytes.length;
+                hit = null;
+            }
+        }
+        if (hit != null)
+        {
+            return new Response.Builder()
+                    .request(request)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(okhttp3.ResponseBody.create(hit.type, hit.bytes))
+                    .build();
+        }
+
+        Response response = chain.proceed(request);
+        if (!response.isSuccessful() || response.body() == null)
+        {
+            return response;
+        }
+
+        okhttp3.MediaType type = response.body().contentType();
+        byte[] bytes = response.body().bytes();
+        response.close();
+
+        // The wiki API reports query errors (and rate limiting) inside a 200 response. Never
+        // keep those, or a single hiccup would stick around for the whole cache lifetime.
+        boolean looksLikeError = false;
+        if (bytes.length > 0 && bytes[0] == '{')
+        {
+            String head = new String(bytes, 0, Math.min(bytes.length, 64), java.nio.charset.StandardCharsets.UTF_8);
+            looksLikeError = head.startsWith("{\"error\"");
+        }
+
+        if (!looksLikeError && bytes.length < CACHE_MAX_BYTES / 8)
+        {
+            synchronized (responseCache)
+            {
+                CachedBody old = responseCache.put(key, new CachedBody(bytes, type, now + ttl));
+                if (old != null)
+                {
+                    responseCacheBytes -= old.bytes.length;
+                }
+                responseCacheBytes += bytes.length;
+                java.util.Iterator<Map.Entry<String, CachedBody>> it = responseCache.entrySet().iterator();
+                while ((responseCache.size() > CACHE_MAX_ENTRIES || responseCacheBytes > CACHE_MAX_BYTES) && it.hasNext())
+                {
+                    Map.Entry<String, CachedBody> eldest = it.next();
+                    responseCacheBytes -= eldest.getValue().bytes.length;
+                    it.remove();
+                }
+            }
+        }
+
+        return response.newBuilder()
+                .body(okhttp3.ResponseBody.create(type, bytes))
+                .build();
+    }
+
     public void resolveExactPageName(String cargoTable, int id, Consumer<String> callback)
     {
         if (id < 0)
@@ -53,7 +223,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -119,6 +289,15 @@ public class ItemInfoClient
         public String quantity;
 
         public String dropType;
+
+        /** How many times the table is rolled per kill (e.g. 2 for "2 x 1/128"); 1 when unknown. */
+        public int rolls = 1;
+
+        /** Which version of the monster this row belongs to (e.g. "Wilderness"), or null. */
+        public String variant;
+
+        /** True when the row comes from a shared table (rare drop table, gem drop table). */
+        public boolean rareTable;
 
         public java.awt.image.BufferedImage skillIcon;
     }
@@ -208,7 +387,13 @@ public class ItemInfoClient
         public List<ShopSource> shops = new ArrayList<>();
         public List<RecipeData> recipes = new ArrayList<>();
 
+        /** What this item contains or rewards when opened (caskets, raid chests, packs). */
+        public List<DropSource> contents = new ArrayList<>();
+
         public boolean isRewards = false;
+
+        /** True if any of this item's own source lookups couldn't reach the wiki. */
+        public boolean failed = false;
     }
 
     public void fetchItemSources(String pageName, int itemId, Consumer<ItemSourcesData> callback)
@@ -269,8 +454,11 @@ public class ItemInfoClient
 
     private void fetchItemSourcesByName(String itemName, String pageName, boolean isBaseFallback, Consumer<ItemSourcesData> callback)
     {
+        // Everything below runs side by side - contents, drop sources, shops and recipes are
+        // independent lookups, so there's no reason to wait on one before starting the next.
         ItemSourcesData data = new ItemSourcesData();
-        AtomicInteger remaining = new AtomicInteger(3);
+        java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicInteger remaining = new AtomicInteger(4);
         Runnable finishOne = () ->
         {
             if (remaining.decrementAndGet() == 0)
@@ -287,24 +475,33 @@ public class ItemInfoClient
                         return;
                     }
                 }
+                data.isRewards = !data.contents.isEmpty();
+                data.failed = failed.get();
                 callback.accept(data);
             }
         };
 
-        fetchDropSources(itemName, result ->
+        // Containers (reward caskets, raid chests, packs) list what they give on their own
+        // page. Those used to replace the normal sources entirely; now both are shown.
+        fetchContents(itemName, pageName, failed, contents ->
         {
-            data.drops = result.drops;
-            data.isRewards = result.isRewards;
+            data.contents = contents;
             finishOne.run();
         });
 
-        fetchShopSources(itemName, shops ->
+        fetchDropSources(itemName, failed, drops ->
+        {
+            data.drops = drops;
+            finishOne.run();
+        });
+
+        fetchShopSources(itemName, failed, shops ->
         {
             data.shops = shops;
             finishOne.run();
         });
 
-        fetchCreationMaterials(itemName, pageName, recipes ->
+        fetchCreationMaterials(itemName, pageName, failed, recipes ->
         {
             data.recipes = recipes;
             finishOne.run();
@@ -315,7 +512,8 @@ public class ItemInfoClient
     {
         return (data.drops == null || data.drops.isEmpty())
                 && (data.shops == null || data.shops.isEmpty())
-                && (data.recipes == null || data.recipes.isEmpty());
+                && (data.recipes == null || data.recipes.isEmpty())
+                && (data.contents == null || data.contents.isEmpty());
     }
 
     /**
@@ -347,7 +545,7 @@ public class ItemInfoClient
         return null;
     }
 
-    private void fetchCreationMaterials(String itemName, String pageName, Consumer<List<RecipeData>> callback)
+    private void fetchCreationMaterials(String itemName, String pageName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<RecipeData>> callback)
     {
         // Recipes are keyed by the wiki PAGE. Try the item's exact page first (it may be
         // disambiguated, e.g. "Teleport to house (tablet)"), then the plain item name, then
@@ -357,7 +555,7 @@ public class ItemInfoClient
         addCandidate(candidates, pageName);
         addCandidate(candidates, itemName);
         addCandidate(candidates, itemName.replaceAll("\\s*\\([^)]*\\)\\s*$", "").trim());
-        tryRecipeCandidates(candidates, 0, itemName, callback);
+        tryRecipeCandidates(candidates, 0, itemName, failed, callback);
     }
 
     private void addCandidate(java.util.List<String> list, String value)
@@ -377,31 +575,54 @@ public class ItemInfoClient
         list.add(v);
     }
 
-    private void tryRecipeCandidates(java.util.List<String> candidates, int index, String matchName, Consumer<List<RecipeData>> callback)
+    private void tryRecipeCandidates(java.util.List<String> candidates, int index, String matchName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<RecipeData>> callback)
     {
-        if (index >= candidates.size())
+        // All candidate pages are queried at once; the first one (in priority order) that has a
+        // matching recipe wins. Same result as trying them one by one, without the waiting.
+        int n = candidates.size() - index;
+        if (n <= 0)
         {
             callback.accept(new ArrayList<>());
             return;
         }
-        queryRecipeMaterials(candidates.get(index), matchName, recipes ->
+        List<List<RecipeData>> results = new ArrayList<>(java.util.Collections.nCopies(n, null));
+        AtomicInteger remaining = new AtomicInteger(n);
+        for (int i = 0; i < n; i++)
         {
-            if (!recipes.isEmpty())
+            final int slot = i;
+            queryRecipeMaterials(candidates.get(index + i), matchName, failed, recipes ->
             {
-                callback.accept(recipes);
-                return;
-            }
-            tryRecipeCandidates(candidates, index + 1, matchName, callback);
-        });
+                synchronized (results)
+                {
+                    results.set(slot, recipes);
+                }
+                if (remaining.decrementAndGet() == 0)
+                {
+                    for (List<RecipeData> r : results)
+                    {
+                        if (r != null && !r.isEmpty())
+                        {
+                            callback.accept(r);
+                            return;
+                        }
+                    }
+                    callback.accept(new ArrayList<>());
+                }
+            });
+        }
     }
 
-    private void queryRecipeMaterials(String queryPage, String matchName, Consumer<List<RecipeData>> callback)
+    private void queryRecipeMaterials(String queryPage, String matchName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<RecipeData>> callback)
     {
         String query = "bucket('recipe').select('uses_material','production_json')"
                 + ".where('page_name','" + escapeForBucketQuery(queryPage) + "').limit(20).run()";
 
         runBucketQuery(query, root ->
         {
+            if (root == null && failed != null)
+            {
+                failed.set(true);
+            }
             List<RecipeData> methods = new ArrayList<>();
             try
             {
@@ -709,14 +930,18 @@ public class ItemInfoClient
 
     public void fetchNpcDrops(String npcName, Consumer<List<DropSource>> callback)
     {
+        fetchNpcDrops(npcName, (drops, failed) -> callback.accept(drops));
+    }
 
-        String query = "bucket('dropsline').select('item_name','drop_json')"
-                + ".where('page_name','" + escapeForBucketQuery(npcName) + "').limit(500).run()";
+    /** As above, also saying whether the wiki couldn't be reached (vs. no drops existing). */
+    public void fetchNpcDrops(String npcName, java.util.function.BiConsumer<List<DropSource>, Boolean> callback)
+    {
+        java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
 
-        runBucketQuery(query, root ->
-        {
-            callback.accept(parseNpcDropRows(root, npcName));
-        });
+        String query = "bucket('dropsline').select('item_name','drop_json','page_name_sub','rare_drop_table')"
+                + ".where('page_name','" + escapeForBucketQuery(npcName) + "')";
+
+        runBucketQueryPaged(query, failed, root -> callback.accept(parseNpcDropRows(root, npcName), failed.get()));
     }
 
     private List<DropSource> parseNpcDropRows(JsonObject root, String npcName)
@@ -735,6 +960,19 @@ public class ItemInfoClient
 
                     ds.source = convertWikiSectionSuffix(rawItemName);
 
+                    // "Abyssal demon#Wilderness" -> variant "Wilderness".
+                    String sub = row.has("page_name_sub") ? firstString(row, "page_name_sub") : null;
+                    if (sub != null && sub.contains("#"))
+                    {
+                        String v = sub.substring(sub.indexOf('#') + 1).trim();
+                        if (!v.isEmpty())
+                        {
+                            ds.variant = v;
+                        }
+                    }
+                    String rdt = row.has("rare_drop_table") ? firstString(row, "rare_drop_table") : null;
+                    ds.rareTable = rdt != null && ("true".equalsIgnoreCase(rdt.trim()) || "1".equals(rdt.trim()));
+
                     if (row.has("drop_json"))
                     {
                         String rawJson = firstString(row, "drop_json");
@@ -747,23 +985,17 @@ public class ItemInfoClient
                                 {
                                     ds.rarity = reduceRarityFraction(blob.get("Rarity").getAsString());
                                 }
+                                if (blob.has("Drop type"))
+                                {
+                                    ds.dropType = firstText(blob.get("Drop type"));
+                                }
                                 if (blob.has("Drop Quantity"))
                                 {
                                     ds.quantity = blob.get("Drop Quantity").getAsString();
                                 }
-                                if (blob.has("Rolls") && ds.rarity != null)
+                                if (blob.has("Rolls"))
                                 {
-                                    try
-                                    {
-                                        int rolls = blob.get("Rolls").getAsInt();
-                                        if (rolls > 1)
-                                        {
-                                            ds.rarity = rolls + " × " + ds.rarity;
-                                        }
-                                    }
-                                    catch (Exception ignored)
-                                    {
-                                    }
+                                    ds.rolls = parseRolls(blob.get("Rolls"));
                                 }
                             }
                             catch (Exception ignored)
@@ -788,7 +1020,7 @@ public class ItemInfoClient
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (DropSource ds : results)
         {
-            String key = ds.source + "|" + ds.quantity + "|" + ds.rarity;
+            String key = ds.source + "|" + ds.quantity + "|" + ds.rarity + "|" + ds.rolls + "|" + ds.variant + "|" + ds.rareTable;
             if (seen.add(key))
             {
                 deduped.add(ds);
@@ -812,61 +1044,37 @@ public class ItemInfoClient
         return base + " (" + section.toLowerCase() + ")";
     }
 
-    private static class DropSourcesResult
+    /** What a container item (casket, chest, pack) gives when opened, from its own page. */
+    private void fetchContents(String itemName, String pageName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<DropSource>> callback)
     {
-        List<DropSource> drops;
-        boolean isRewards;
+        String query = "bucket('dropsline').select('item_name','drop_json','page_name_sub','rare_drop_table')"
+                + ".where('page_name','" + escapeForBucketQuery(itemName) + "')";
+        runBucketQueryPaged(query, failed, root -> callback.accept(parseNpcDropRows(root, itemName)));
     }
 
-    private void fetchDropSources(String itemName, Consumer<DropSourcesResult> callback)
+    private void fetchDropSources(String itemName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<DropSource>> callback)
     {
-
-        String rewardsQuery = "bucket('dropsline').select('item_name','drop_json')"
-                + ".where('page_name','" + escapeForBucketQuery(itemName) + "').limit(500).run()";
-
-        runBucketQuery(rewardsQuery, rewardsRoot ->
-        {
-            List<DropSource> rewards = parseNpcDropRows(rewardsRoot, itemName);
-            if (!rewards.isEmpty())
-            {
-                DropSourcesResult result = new DropSourcesResult();
-                result.drops = rewards;
-                result.isRewards = true;
-                callback.accept(result);
-                return;
-            }
-
-            fetchNormalDropSources(itemName, callback);
-        });
-    }
-
-    private void fetchNormalDropSources(String itemName, Consumer<DropSourcesResult> callback)
-    {
-
         String query = "bucket('dropsline').select('page_name','drop_json')"
-                + ".where('item_name','" + escapeForBucketQuery(itemName) + "').limit(500).run()";
+                + ".where('item_name','" + escapeForBucketQuery(itemName) + "')";
 
-        runBucketQuery(query, root ->
+        runBucketQueryPaged(query, failed, root ->
         {
             List<DropSource> drops = parseDropRows(root, itemName);
             if (!drops.isEmpty())
             {
-                DropSourcesResult result = new DropSourcesResult();
-                result.drops = drops;
-                result.isRewards = false;
-                callback.accept(result);
+                callback.accept(drops);
                 return;
             }
 
             String clueScrollEquivalent = scrollBoxToClueScrollName(itemName);
             if (clueScrollEquivalent != null)
             {
-                fetchDropSourcesForClueScrollEquivalent(clueScrollEquivalent, callback);
+                fetchDropSourcesForName(clueScrollEquivalent, callback);
                 return;
             }
 
             String baseName = itemName.replaceAll("\\s*\\([^)]*\\)\\s*$", "").trim();
-            fetchDropSourcesInertFallback(baseName, callback);
+            fetchDropSourcesForName(baseName + "#Inert", callback);
         });
     }
 
@@ -880,33 +1088,24 @@ public class ItemInfoClient
         return "Clue scroll (" + matcher.group(1) + ")";
     }
 
-    private void fetchDropSourcesForClueScrollEquivalent(String clueScrollName, Consumer<DropSourcesResult> callback)
+    private void fetchDropSourcesForName(String dropItemName, Consumer<List<DropSource>> callback)
     {
         String query = "bucket('dropsline').select('page_name','drop_json')"
-                + ".where('item_name','" + escapeForBucketQuery(clueScrollName) + "').limit(500).run()";
-
-        runBucketQuery(query, root ->
-        {
-            DropSourcesResult result = new DropSourcesResult();
-            result.drops = parseDropRows(root, clueScrollName);
-            result.isRewards = false;
-            callback.accept(result);
-        });
+                + ".where('item_name','" + escapeForBucketQuery(dropItemName) + "')";
+        runBucketQueryPaged(query, root -> callback.accept(parseDropRows(root, dropItemName)));
     }
 
-    private void fetchDropSourcesInertFallback(String itemName, Consumer<DropSourcesResult> callback)
+    private int parseRolls(JsonElement el)
     {
-        String inertName = itemName + "#Inert";
-        String query = "bucket('dropsline').select('page_name','drop_json')"
-                + ".where('item_name','" + escapeForBucketQuery(inertName) + "').limit(500).run()";
-
-        runBucketQuery(query, root ->
+        try
         {
-            DropSourcesResult result = new DropSourcesResult();
-            result.drops = parseDropRows(root, inertName);
-            result.isRewards = false;
-            callback.accept(result);
-        });
+            int rolls = (int) Math.round(Double.parseDouble(el.getAsString().trim()));
+            return Math.max(1, rolls);
+        }
+        catch (Exception e)
+        {
+            return 1;
+        }
     }
 
     private String reduceRarityFraction(String raw)
@@ -983,7 +1182,7 @@ public class ItemInfoClient
                                 }
                                 if (blob.has("Drop type"))
                                 {
-                                    ds.dropType = blob.get("Drop type").getAsString();
+                                    ds.dropType = firstText(blob.get("Drop type"));
                                 }
 
                                 if (blob.has("Dropped from"))
@@ -1004,20 +1203,9 @@ public class ItemInfoClient
                                     ds.quantity = blob.get("Drop Quantity").getAsString();
                                 }
 
-                                if (blob.has("Rolls") && ds.rarity != null)
+                                if (blob.has("Rolls"))
                                 {
-                                    try
-                                    {
-                                        int rolls = blob.get("Rolls").getAsInt();
-                                        if (rolls > 1)
-                                        {
-                                            ds.rarity = rolls + " × " + ds.rarity;
-                                        }
-                                    }
-                                    catch (Exception ignored)
-                                    {
-
-                                    }
+                                    ds.rolls = parseRolls(blob.get("Rolls"));
                                 }
                             }
                             catch (Exception ignored)
@@ -1070,12 +1258,12 @@ public class ItemInfoClient
         return Double.MAX_VALUE;
     }
 
-    private void fetchShopSources(String itemName, Consumer<List<ShopSource>> callback)
+    private void fetchShopSources(String itemName, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<List<ShopSource>> callback)
     {
         String query = "bucket('storeline').select('sold_by','store_sell_price','store_currency','store_stock','sold_item_json')"
-                + ".where('sold_item','" + escapeForBucketQuery(itemName) + "').limit(500).run()";
+                + ".where('sold_item','" + escapeForBucketQuery(itemName) + "')";
 
-        runBucketQuery(query, root ->
+        runBucketQueryPaged(query, failed, root ->
         {
             List<ShopSource> results = new ArrayList<>();
             try
@@ -1400,6 +1588,56 @@ public class ItemInfoClient
         }
     }
 
+    private static final int BUCKET_PAGE_SIZE = 500;
+    private static final int BUCKET_MAX_PAGES = 8;
+
+    /**
+     * Runs a bucket query (given without limit/offset/run) and collects every page of results,
+     * so long lists - an item dropped by hundreds of monsters - are never cut off at the first
+     * 500 rows. Calls back with a {"bucket": [...]} object shaped like a single-page response.
+     * If a later page fails, whatever was already collected is returned.
+     */
+    private void runBucketQueryPaged(String baseQuery, Consumer<JsonObject> callback)
+    {
+        runBucketQueryPaged(baseQuery, null, callback);
+    }
+
+    /** As above; if the first page can't be fetched, {@code failed} is set. */
+    private void runBucketQueryPaged(String baseQuery, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<JsonObject> callback)
+    {
+        JsonArray all = new JsonArray();
+        fetchBucketPage(baseQuery, 0, all, failed, callback);
+    }
+
+    private void fetchBucketPage(String baseQuery, int page, JsonArray all, java.util.concurrent.atomic.AtomicBoolean failed, Consumer<JsonObject> callback)
+    {
+        String query = baseQuery + ".limit(" + BUCKET_PAGE_SIZE + ")"
+                + (page > 0 ? ".offset(" + (page * BUCKET_PAGE_SIZE) + ")" : "")
+                + ".run()";
+        runBucketQuery(query, root ->
+        {
+            if (root == null && page == 0 && failed != null)
+            {
+                failed.set(true);
+            }
+            int got = 0;
+            if (root != null && root.has("bucket") && root.get("bucket").isJsonArray())
+            {
+                JsonArray rows = root.getAsJsonArray("bucket");
+                got = rows.size();
+                all.addAll(rows);
+            }
+            if (got >= BUCKET_PAGE_SIZE && page + 1 < BUCKET_MAX_PAGES)
+            {
+                fetchBucketPage(baseQuery, page + 1, all, failed, callback);
+                return;
+            }
+            JsonObject merged = new JsonObject();
+            merged.add("bucket", all);
+            callback.accept(merged);
+        });
+    }
+
     private void runBucketQuery(String query, Consumer<JsonObject> callback)
     {
         HttpUrl url = HttpUrl.parse(WIKI_API_BASE).newBuilder()
@@ -1412,7 +1650,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -1429,7 +1667,7 @@ public class ItemInfoClient
                     if (!response.isSuccessful() || response.body() == null)
                     {
                         log.warn("Bucket query got HTTP {} for: {}", response.code(), url);
-                        callback.accept(null);
+                                callback.accept(null);
                         return;
                     }
 
@@ -1780,7 +2018,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -1844,7 +2082,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -1897,7 +2135,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -1949,7 +2187,7 @@ public class ItemInfoClient
     {
         Request request = new Request.Builder().url(imageUrl).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -1979,6 +2217,206 @@ public class ItemInfoClient
         });
     }
 
+    // ------------------------------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------------------------------
+
+    public static class SearchHit
+    {
+        public String title;
+        public String thumbUrl;
+    }
+
+    private static final String CAT_ITEMS = "Category:Items";
+    private static final String CAT_MONSTERS = "Category:Monsters";
+    private static final String CAT_NPCS = "Category:Non-player characters";
+    private static final String CAT_SCENERY = "Category:Scenery";
+
+    /**
+     * Finds wiki pages of one type ("ITEM", "NPC" or "OBJECT") whose titles match what's been
+     * typed. Pages are filtered by the wiki's own type categories, so an NPC search only ever
+     * returns NPCs and monsters. Title-prefix matches come first, then other title matches.
+     */
+    public void searchPages(String text, String type, Consumer<List<SearchHit>> callback)
+    {
+        java.util.Set<String> wanted = new java.util.HashSet<>();
+        switch (type)
+        {
+            case "NPC":
+                wanted.add(CAT_MONSTERS);
+                wanted.add(CAT_NPCS);
+                break;
+            case "OBJECT":
+                wanted.add(CAT_SCENERY);
+                break;
+            default:
+                wanted.add(CAT_ITEMS);
+                break;
+        }
+
+        List<List<SearchHit>> parts = new ArrayList<>(java.util.Arrays.asList(null, null));
+        AtomicInteger remaining = new AtomicInteger(2);
+        Runnable done = () ->
+        {
+            if (remaining.decrementAndGet() != 0)
+            {
+                return;
+            }
+            List<SearchHit> merged = new ArrayList<>();
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (List<SearchHit> part : parts)
+            {
+                if (part == null)
+                {
+                    continue;
+                }
+                for (SearchHit h : part)
+                {
+                    if (seen.add(h.title.toLowerCase()))
+                    {
+                        merged.add(h);
+                    }
+                }
+            }
+            callback.accept(merged.size() > 20 ? merged.subList(0, 20) : merged);
+        };
+
+        HttpUrl prefix = searchUrl(text, true);
+        HttpUrl full = searchUrl(text, false);
+        runSearch(prefix, wanted, hits ->
+        {
+            synchronized (parts)
+            {
+                parts.set(0, hits);
+            }
+            done.run();
+        });
+        runSearch(full, wanted, hits ->
+        {
+            synchronized (parts)
+            {
+                parts.set(1, hits);
+            }
+            done.run();
+        });
+    }
+
+    private HttpUrl searchUrl(String text, boolean prefix)
+    {
+        HttpUrl.Builder b = HttpUrl.parse(WIKI_API_BASE).newBuilder()
+                .addQueryParameter("action", "query")
+                .addQueryParameter("format", "json")
+                .addQueryParameter("redirects", "1")
+                .addQueryParameter("prop", "categories|pageimages")
+                .addQueryParameter("clcategories", CAT_ITEMS + "|" + CAT_MONSTERS + "|" + CAT_NPCS + "|" + CAT_SCENERY)
+                .addQueryParameter("cllimit", "max")
+                .addQueryParameter("piprop", "thumbnail")
+                .addQueryParameter("pithumbsize", "48")
+                .addQueryParameter("pilimit", "50");
+        if (prefix)
+        {
+            b.addQueryParameter("generator", "prefixsearch")
+                    .addQueryParameter("gpssearch", text)
+                    .addQueryParameter("gpsnamespace", "0")
+                    .addQueryParameter("gpslimit", "40");
+        }
+        else
+        {
+            b.addQueryParameter("generator", "search")
+                    .addQueryParameter("gsrsearch", "intitle:" + text)
+                    .addQueryParameter("gsrnamespace", "0")
+                    .addQueryParameter("gsrlimit", "40");
+        }
+        return b.build();
+    }
+
+    private void runSearch(HttpUrl url, java.util.Set<String> wanted, Consumer<List<SearchHit>> callback)
+    {
+        Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).build();
+        http().newCall(request).enqueue(new okhttp3.Callback()
+        {
+            @Override
+            public void onFailure(okhttp3.Call call, IOException e)
+            {
+                callback.accept(new ArrayList<>());
+            }
+
+            @Override
+            public void onResponse(okhttp3.Call call, Response response) throws IOException
+            {
+                List<SearchHit> hits = new ArrayList<>();
+                try (response)
+                {
+                    if (!response.isSuccessful() || response.body() == null)
+                    {
+                                callback.accept(hits);
+                        return;
+                    }
+                    JsonObject root = gson.fromJson(response.body().string(), JsonObject.class);
+                    if (root == null || !root.has("query") || !root.getAsJsonObject("query").has("pages"))
+                    {
+                        callback.accept(hits);
+                        return;
+                    }
+                    List<JsonObject> pages = new ArrayList<>();
+                    for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("query").getAsJsonObject("pages").entrySet())
+                    {
+                        if (e.getValue().isJsonObject())
+                        {
+                            pages.add(e.getValue().getAsJsonObject());
+                        }
+                    }
+                    pages.sort(Comparator.comparingInt(o -> o.has("index") ? o.get("index").getAsInt() : Integer.MAX_VALUE));
+                    for (JsonObject page : pages)
+                    {
+                        String title = plainString(page, "title");
+                        if (title == null || title.contains("/") || !page.has("categories"))
+                        {
+                            continue;
+                        }
+                        boolean match = false;
+                        for (JsonElement c : page.getAsJsonArray("categories"))
+                        {
+                            String cat = plainString(c.getAsJsonObject(), "title");
+                            if (cat != null && wanted.contains(cat))
+                            {
+                                match = true;
+                                break;
+                            }
+                        }
+                        if (!match)
+                        {
+                            continue;
+                        }
+                        SearchHit hit = new SearchHit();
+                        hit.title = title;
+                        if (page.has("thumbnail") && page.getAsJsonObject("thumbnail").has("source"))
+                        {
+                            hit.thumbUrl = page.getAsJsonObject("thumbnail").get("source").getAsString();
+                        }
+                        hits.add(hit);
+                    }
+                }
+                catch (Exception e)
+                {
+                    log.debug("Failed to parse wiki search for {}", url, e);
+                }
+                callback.accept(hits);
+            }
+        });
+    }
+
+    /** Downloads a small image (search result thumbnails). Cached like everything else. */
+    public void fetchThumbnail(String url, Consumer<BufferedImage> callback)
+    {
+        if (url == null)
+        {
+            callback.accept(null);
+            return;
+        }
+        downloadImage(url, callback);
+    }
+
     public static class InfoboxData
     {
         public String released;
@@ -2005,6 +2443,19 @@ public class ItemInfoClient
         public String poisonous;
         public String slayerLevel;
         public String quest;
+        public String hitpoints;
+        public String attackSpeed;
+        public String size;
+        public String attributes;
+        public String slayerXp;
+        public String slayerCategory;
+        public String assignedBy;
+        public String weaknessType;
+        public String weaknessPercent;
+        public String poisonResistance;
+        public String venomResistance;
+        public String immuneCannon;
+        public String immuneThrall;
     }
 
     public static class ObjectInfoboxData
@@ -2041,7 +2492,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2102,6 +2553,19 @@ public class ItemInfoClient
                     data.poisonous = extractFieldWithFallback(infoboxBlock, "poisonous", null, versionIndex);
                     data.slayerLevel = extractFieldWithFallback(infoboxBlock, "slaylvl", null, versionIndex);
                     data.quest = extractFieldWithFallback(infoboxBlock, "quest", null, versionIndex);
+                    data.hitpoints = npcField(infoboxBlock, "hitpoints", versionIndex);
+                    data.attackSpeed = npcField(infoboxBlock, "attack speed", versionIndex);
+                    data.size = npcField(infoboxBlock, "size", versionIndex);
+                    data.attributes = npcField(infoboxBlock, "attributes", versionIndex);
+                    data.slayerXp = npcField(infoboxBlock, "slayxp", versionIndex);
+                    data.slayerCategory = npcField(infoboxBlock, "cat", versionIndex);
+                    data.assignedBy = npcField(infoboxBlock, "assignedby", versionIndex);
+                    data.weaknessType = npcField(infoboxBlock, "elementalweaknesstype", versionIndex);
+                    data.weaknessPercent = npcField(infoboxBlock, "elementalweaknesspercent", versionIndex);
+                    data.poisonResistance = npcField(infoboxBlock, "poisonresistance", versionIndex);
+                    data.venomResistance = npcField(infoboxBlock, "venomresistance", versionIndex);
+                    data.immuneCannon = npcField(infoboxBlock, "immunecannon", versionIndex);
+                    data.immuneThrall = npcField(infoboxBlock, "immunethrall", versionIndex);
 
                     if (data.released != null)
                     {
@@ -2166,7 +2630,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2260,7 +2724,7 @@ public class ItemInfoClient
 
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2484,6 +2948,32 @@ public class ItemInfoClient
         return null;
     }
 
+    /** A JSON value as text; for a list (["combat","slayer"]) its first entry. */
+    private static String firstText(com.google.gson.JsonElement e)
+    {
+        if (e == null || e.isJsonNull())
+        {
+            return null;
+        }
+        if (e.isJsonArray())
+        {
+            return e.getAsJsonArray().size() > 0 ? firstText(e.getAsJsonArray().get(0)) : null;
+        }
+        return e.isJsonPrimitive() ? e.getAsString() : null;
+    }
+
+    /** An infobox field as plain text, or null when it's missing, empty or unknown. */
+    private String npcField(String block, String name, String versionIndex)
+    {
+        String raw = extractFieldWithFallback(block, name, null, versionIndex);
+        if (raw == null)
+        {
+            return null;
+        }
+        String v = cleanWikiValue(raw.replaceAll("(?is)<ref[^>]*/>|<ref[^>]*>.*?</ref>", ""));
+        return v.equalsIgnoreCase("Unknown") || v.equalsIgnoreCase("N/A") ? null : v;
+    }
+
     private String cleanWikiValue(String raw)
     {
         String cleaned = raw.replaceAll("\\[\\[(?:[^|\\]]*\\|)?([^\\]]*)\\]\\]", "$1");
@@ -2504,6 +2994,8 @@ public class ItemInfoClient
     {
         public List<Long> prices = new ArrayList<>();
         public List<Long> timestamps = new ArrayList<>();
+        /** Units traded in each period of the chart, lined up with {@link #prices}. */
+        public List<Long> volumes = new ArrayList<>();
         public Long instaBuy;
         public Long instaSell;
         public Integer buyLimit;
@@ -2635,7 +3127,7 @@ public class ItemInfoClient
         HttpUrl url = HttpUrl.parse("https://prices.runescape.wiki/api/v1/osrs/mapping").newBuilder().build();
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2699,7 +3191,7 @@ public class ItemInfoClient
                 .build();
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2726,6 +3218,7 @@ public class ItemInfoClient
                             m.prices = new ArrayList<>(prices.subList(from, prices.size()));
                             m.timestamps = new ArrayList<>(times.subList(from, times.size()));
                             List<Long> keptVols = new ArrayList<>(vols.subList(from, vols.size()));
+                            m.volumes = keptVols;
                             if (!keptVols.isEmpty())
                             {
                                 m.todayVolume = keptVols.get(keptVols.size() - 1);
@@ -2756,7 +3249,7 @@ public class ItemInfoClient
                 .build();
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)
@@ -2783,6 +3276,7 @@ public class ItemInfoClient
                             m.prices = new ArrayList<>(prices.subList(from, prices.size()));
                             m.timestamps = new ArrayList<>(times.subList(from, times.size()));
                             List<Long> keptVols = new ArrayList<>(vols.subList(from, vols.size()));
+                            m.volumes = keptVols;
                             if (!keptVols.isEmpty())
                             {
                                 m.todayVolume = keptVols.get(keptVols.size() - 1);
@@ -2878,7 +3372,7 @@ public class ItemInfoClient
                 .build();
         Request request = new Request.Builder().url(url).header("User-Agent", USER_AGENT).header("Cache-Control", "no-store").build();
 
-        okHttpClient.newCall(request).enqueue(new okhttp3.Callback()
+        http().newCall(request).enqueue(new okhttp3.Callback()
         {
             @Override
             public void onFailure(okhttp3.Call call, IOException e)

@@ -12,19 +12,22 @@ Examining something in game tells you almost nothing. What drops it? What's the 
 
 ## What you get
 
-- A live GE price with a graph you can hover for any day's price, plus a ticker showing the move over the day, week, month, and year.
-- Every monster that drops an item, with quantities and drop rates, sorted by rarity.
-- Full recipes for anything you make yourself: the materials and amounts, the skill levels, and where to make it (furnace, blast furnace, and so on), with each method listed separately when there's more than one.
-- The shops that sell it and for how much, slayer points and other currencies included.
-- Combat stats for NPCs and equipment bonuses for gear.
-- Reward caskets and raid chests show their actual loot, not an empty list.
-- Click any monster or item to jump to its page, with back and home buttons to retrace your steps.
+- A live GE price with a chart you can hover for any day's price, plus the change over the day, week, month, and year at a glance.
+- Every way to get an item in one Sources tab: what drops it, what it's made from, which shops sell it, and what's inside it if it's a casket or chest. Nothing is cut off, even items with hundreds of sources.
+- Drop tables grouped by rarity (Always, Common, Uncommon, Rare, Very rare) in the wiki's colours, with the drop rate and the percentage side by side. Long lists get a filter box and can be sorted by rarity, name, or level.
+- Every drop shows what its stack is worth (Grand Exchange or high alch, your pick), and each table shows the average loot per kill. Monsters with several versions get a tab per version, and the shared rare and gem drop tables sit in their own section.
+- A search box at the top: pick Item, NPC or Object and results appear as you type, like the GE.
+- Monster levels coloured like in game, green if they're weaker than you and red if they're stronger.
+- Full recipes: skill levels, where to make it, and every material with its icon. Items with more than one method list each one separately.
+- Shops with their location, price (coins, slayer points or any other currency) and stock.
+- Equipment bonuses laid out like the equipment screen, and full combat stats for monsters.
+- Click any monster, item, or material to jump to its page. Back steps through every page you've visited, one at a time, and reopens the tab you were on.
 
 <p align="center">
-  <img src="panel.gif" width="250" alt="The panel">
+  <img src="screenshots.png" width="800" alt="Quick Wiki in RuneLite: the Abyssal bludgeon page with its price chart, the Revenant imp drop table, and item search as you type">
 </p>
 
-The drops, shops, and recipe lists share the panel so you can see all of them at once, and you can collapse whichever ones you don't need.
+Pages you've already opened come back instantly, and everything on a page loads at the same time, so the Sources and Stats tabs are usually ready before you click them.
 
 ## Hotkey
 

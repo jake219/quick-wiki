@@ -62,11 +62,22 @@ public interface ItemInfoConfig extends Config
     @ConfigItem(
             keyName = "showGrandExchangeTrends",
             name = "Grand Exchange chart & ticker",
-            description = "Show the Grand Exchange price history chart and price-change ticker for items.",
+            description = "Show the Grand Exchange price history chart and the price change over the day, week, month and year.",
             position = 3
     )
     default boolean showGrandExchangeTrends()
     {
         return true;
+    }
+
+    @ConfigItem(
+            keyName = "darkMode",
+            name = "Dark mode",
+            description = "Use a dark charcoal panel instead of the OSRS stone look.",
+            position = 4
+    )
+    default boolean darkMode()
+    {
+        return false;
     }
 }
