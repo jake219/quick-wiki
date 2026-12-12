@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +57,7 @@ public class ItemInfoPlugin extends Plugin
     private static final int COINS_ITEM_ID = ItemID.COINS;
     private static final int HISTORY_LIMIT = 40;
     private static final int ICON_LOOKUPS_IN_FLIGHT = 4;
+    private static final int ITEM_ICON_BATCH_SIZE = 4;
 
     @Inject
     private Client client;
@@ -1268,13 +1270,27 @@ public class ItemInfoPlugin extends Plugin
      */
     private void loadItemIcons(Collection<String> names, int gen)
     {
-        List<String> needWiki = new ArrayList<>();
-        for (String name : names)
+        loadItemIconBatch(names.iterator(), new ArrayList<>(), gen);
+    }
+
+    private void loadItemIconBatch(Iterator<String> names, List<String> needWiki, int gen)
+    {
+        if (stale(gen))
         {
+            return;
+        }
+
+        int processed = 0;
+        // Keep local item lookups from monopolizing the client thread on large source lists.
+        while (names.hasNext() && processed < ITEM_ICON_BATCH_SIZE)
+        {
+            String name = names.next();
+            processed++;
             if (stale(gen))
             {
                 return;
             }
+
             Integer id = resolvedItemIdCache.get(name);
             if (id == null)
             {
@@ -1303,6 +1319,17 @@ public class ItemInfoPlugin extends Plugin
             }
         }
 
+        if (names.hasNext())
+        {
+            clientThread.invoke(() -> loadItemIconBatch(names, needWiki, gen));
+            return;
+        }
+
+        startWikiItemIconLookups(needWiki, gen);
+    }
+
+    private void startWikiItemIconLookups(List<String> needWiki, int gen)
+    {
         if (!needWiki.isEmpty())
         {
             AtomicInteger next = new AtomicInteger(0);

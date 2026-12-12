@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -63,7 +64,9 @@ public class ItemInfoPanel extends PluginPanel
     private static final String WIKI_HOME = "https://oldschool.runescape.wiki/";
     private static final String[] GRAPH_RANGES = {"1D", "1W", "1M", "1Y"};
     private static final int FILTER_THRESHOLD = 10;
-    private static final int ROW_CHUNK = 60;
+    private static final int ROW_CHUNK = 16;
+    /** Rows shown before a "Show more" button. Keeps huge source lists (Law rune) light. */
+    private static final int ROW_PAGE = 60;
     private static final Color ROW_SHADE = new Color(0, 0, 0, 42);
     private static final Color LOOT_CARD = new Color(255, 255, 255, 11);
     private static final Color LOOT_CARD_EDGE = new Color(0, 0, 0, 80);
@@ -78,6 +81,7 @@ public class ItemInfoPanel extends PluginPanel
     private Runnable graphRangeListener;
     private Runnable retryListener;
     private ItemInfoClient.ItemSourcesData lastItemSources;
+    private boolean sourcesNeedBuild;
     private BiConsumer<String, String> sourceClickListener;
     private Consumer<String> itemClickListener;
 
@@ -106,9 +110,12 @@ public class ItemInfoPanel extends PluginPanel
     private boolean statsTabVisible;
     private boolean sourcesLoading;
     private int sourcesCount = -1;
+    private int pendingSourceTables;
 
     /** Bumped whenever the page changes, so slow background row building can tell it's stale. */
     private int pageGeneration;
+    /** Bumped when item-source rendering is replaced or no longer visible. */
+    private int sourceBuildGeneration;
 
     /** Item sprites already resolved for this page, by item name. */
     private final Map<String, BufferedImage> itemIcons = new HashMap<>();
@@ -230,9 +237,30 @@ public class ItemInfoPanel extends PluginPanel
 
     private final ScrollColumn body = new ScrollColumn();
     private final JScrollPane scroll = new JScrollPane(body);
+    private final CardLayout bodyCardLayout = new CardLayout();
+    private final Map<JComponent, String> bodyCards = new IdentityHashMap<>();
+    private JComponent activeBodyView;
+    private int bodyCardSequence;
+    // Hidden cards may be taller; only the selected page should determine the scroll range.
+    private final JPanel bodyViews = new JPanel(bodyCardLayout)
+    {
+        @Override
+        public Dimension getPreferredSize()
+        {
+            if (activeBodyView == null)
+            {
+                return super.getPreferredSize();
+            }
+            Dimension preferred = activeBodyView.getPreferredSize();
+            Insets insets = getInsets();
+            return new Dimension(preferred.width + insets.left + insets.right,
+                    preferred.height + insets.top + insets.bottom);
+        }
+    };
 
     private final JPanel overviewView = column();
-    private final JPanel sourcesView = column();
+    private JPanel sourcesView = column();
+    private JPanel sourcesBuildingView;
     private final JPanel statsView = column();
     private JPanel homeView;
 
@@ -257,6 +285,8 @@ public class ItemInfoPanel extends PluginPanel
         body.setBackground(BG);
         body.setOpaque(true);
         body.setBorder(BorderFactory.createEmptyBorder(PAD, PAD, PAD + 4, PAD));
+        bodyViews.setOpaque(false);
+        body.add(bodyViews, BorderLayout.NORTH);
 
         scroll.setBorder(BorderFactory.createEmptyBorder());
         scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
@@ -1190,13 +1220,12 @@ public class ItemInfoPanel extends PluginPanel
         propertiesSlot.add(skeletonCard("Properties", 5));
         descriptionSlot.add(skeletonCard("Description", 3));
 
-        sourcesView.removeAll();
-        sourcesView.add(loadingCard("Finding every source..."));
         statsView.removeAll();
         statsView.add(loadingCard("Loading stats..."));
 
         refreshTabs();
         selectTab(TAB_OVERVIEW);
+        resetSourcesViewForLoading();
         revalidate();
         repaint();
     }
@@ -1275,6 +1304,11 @@ public class ItemInfoPanel extends PluginPanel
         {
             return;
         }
+        if (TAB_SOURCES.equals(currentTab) && !TAB_SOURCES.equals(key))
+        {
+            sourceBuildGeneration++;
+            sourcesNeedBuild = lastItemSources != null && pendingSourceTables > 0;
+        }
         if (TAB_STATS.equals(key) && !statsTabVisible)
         {
             pendingTab = key;
@@ -1286,11 +1320,19 @@ public class ItemInfoPanel extends PluginPanel
         }
         currentTab = key;
         tabs.setActive(key);
+        if (TAB_SOURCES.equals(key) && sourcesNeedBuild && lastItemSources != null)
+        {
+            setItemSources(lastItemSources);
+        }
         if (searching)
         {
             return;
         }
         JPanel view = TAB_SOURCES.equals(key) ? sourcesView : TAB_STATS.equals(key) ? statsView : overviewView;
+        if (TAB_SOURCES.equals(key) && pendingSourceTables > 0)
+        {
+            view = sourcesBuildingView();
+        }
         setBody(view);
     }
 
@@ -1342,12 +1384,134 @@ public class ItemInfoPanel extends PluginPanel
 
     private void setBody(JComponent view)
     {
-        body.removeAll();
-        body.add(view, BorderLayout.NORTH);
-        body.add(topFooter(), BorderLayout.SOUTH);
+        // Keep inactive pages mounted so switching tabs does not recursively detach large trees.
+        String card = bodyCard(view);
+        activeBodyView = view;
+        bodyCardLayout.show(bodyViews, card);
+        if (topFooter().getParent() != body)
+        {
+            body.add(topFooter(), BorderLayout.SOUTH);
+        }
         body.revalidate();
         body.repaint();
-        SwingUtilities.invokeLater(() -> scroll.getVerticalScrollBar().setValue(0));
+        SwingUtilities.invokeLater(() -> resetScrollAfterLayout(view, false));
+    }
+
+    private void resetScrollAfterLayout(JComponent view, boolean secondPass)
+    {
+        if (activeBodyView != view)
+        {
+            return;
+        }
+
+        scroll.getViewport().setViewPosition(new Point(0, 0));
+        scroll.getVerticalScrollBar().setValue(0);
+        if (secondPass)
+        {
+            return;
+        }
+
+        SwingUtilities.invokeLater(() -> resetScrollAfterLayout(view, true));
+    }
+
+    private void sourceTableBuildComplete(int sourceGen)
+    {
+        if (sourceGen != sourceBuildGeneration || pendingSourceTables <= 0)
+        {
+            return;
+        }
+        pendingSourceTables--;
+        if (pendingSourceTables == 0 && currentTab.equals(TAB_SOURCES))
+        {
+            // Show the expanding source tree only after its preferred height has stabilized.
+            setBody(sourcesView);
+        }
+    }
+
+    private JPanel sourcesBuildingView()
+    {
+        if (sourcesBuildingView == null)
+        {
+            sourcesBuildingView = column();
+            sourcesBuildingView.add(loadingCard("Preparing sources..."));
+        }
+        return sourcesBuildingView;
+    }
+
+    private String bodyCard(JComponent view)
+    {
+        String card = bodyCards.get(view);
+        if (card == null)
+        {
+            card = "body-" + ++bodyCardSequence;
+            bodyCards.put(view, card);
+            bodyViews.add(view, card);
+        }
+        return card;
+    }
+
+    private void resetSourcesViewForLoading()
+    {
+        JPanel oldView = sourcesView;
+        sourcesView = column();
+        sourcesView.setOpaque(false);
+        sourcesView.add(loadingCard("Finding every source..."));
+        bodyCard(sourcesView);
+
+        // Avoid a long recursive removeNotify walk when the previous item had a large drop table.
+        List<Container> containers = new ArrayList<>();
+        collectContainersBottomUp(oldView, containers);
+        clearSourceViewChunk(containers, 0, oldView);
+    }
+
+    private void collectContainersBottomUp(Container container, List<Container> containers)
+    {
+        for (Component child : container.getComponents())
+        {
+            if (child instanceof Container)
+            {
+                collectContainersBottomUp((Container) child, containers);
+            }
+        }
+        containers.add(container);
+    }
+
+    private void clearSourceViewChunk(List<Container> containers, int index, JPanel oldView)
+    {
+        int removed = 0;
+        while (index < containers.size() && removed < ROW_CHUNK)
+        {
+            Container container = containers.get(index);
+            if (container.getComponentCount() == 0)
+            {
+                index++;
+            }
+            else
+            {
+                container.remove(container.getComponentCount() - 1);
+                removed++;
+            }
+        }
+
+        if (index < containers.size())
+        {
+            final int nextIndex = index;
+            SwingUtilities.invokeLater(() -> clearSourceViewChunk(containers, nextIndex, oldView));
+            return;
+        }
+
+        removeBodyView(oldView);
+        bodyViews.revalidate();
+        bodyViews.repaint();
+    }
+
+    private void removeBodyView(JComponent view)
+    {
+        String card = bodyCards.remove(view);
+        if (card != null)
+        {
+            bodyViews.remove(view);
+        }
     }
 
     // =====================================================================================
@@ -2649,8 +2813,6 @@ public class ItemInfoPanel extends PluginPanel
     {
         sourcesLoading = false;
         lastItemSources = data;
-        sourcesView.removeAll();
-        final int gen = pageGeneration;
 
         List<ItemInfoClient.DropSource> contents = data != null && data.contents != null ? data.contents : new ArrayList<>();
         List<ItemInfoClient.RecipeData> recipes = usableRecipes(data != null ? data.recipes : null);
@@ -2659,11 +2821,25 @@ public class ItemInfoPanel extends PluginPanel
 
         sourcesCount = contents.size() + recipes.size() + drops.size() + shops.size();
 
+        if (!TAB_SOURCES.equals(currentTab))
+        {
+            sourceBuildGeneration++;
+            sourcesNeedBuild = true;
+            refreshTabs();
+            return;
+        }
+
+        sourcesNeedBuild = false;
+        sourcesView.removeAll();
+        final int gen = pageGeneration;
+        final int sourceGen = ++sourceBuildGeneration;
+        pendingSourceTables = 0;
+
         Map<String, JComponent> sections = new LinkedHashMap<>();
         if (!contents.isEmpty())
         {
             sections.put("Contents", section("contents", "Contents", contents.size(),
-                    new DropTable(contents, true, false, gen).build(), theme("casket", 18, null)));
+                    new DropTable(contents, true, false, gen, sourceGen).build(), theme("casket", 18, null)));
         }
         if (!recipes.isEmpty())
         {
@@ -2679,12 +2855,12 @@ public class ItemInfoPanel extends PluginPanel
         if (!killed.isEmpty())
         {
             sections.put("Dropped by", section("droppedby", "Dropped by", killed.size(),
-                    new DropTable(killed, false, true, gen).build(), combatIcon(16)));
+                    new DropTable(killed, false, true, gen, sourceGen).build(), combatIcon(16)));
         }
         if (!pickpocketed.isEmpty())
         {
             sections.put("Pickpocket", section("pickpocket", "Pickpocketed from", pickpocketed.size(),
-                    new DropTable(pickpocketed, false, true, gen).build(), skill("thieving")));
+                    new DropTable(pickpocketed, false, true, gen, sourceGen).build(), skill("thieving")));
         }
         if (!shops.isEmpty())
         {
@@ -2737,6 +2913,10 @@ public class ItemInfoPanel extends PluginPanel
         refreshTabs();
         sourcesView.revalidate();
         sourcesView.repaint();
+        if (pendingSourceTables > 0 && currentTab.equals(TAB_SOURCES))
+        {
+            setBody(sourcesBuildingView());
+        }
     }
 
     /**
@@ -3305,10 +3485,14 @@ public class ItemInfoPanel extends PluginPanel
         private final boolean itemRows;
         private final boolean allowLevelSort;
         private final int gen;
+        private final int sourceGen;
         private final JPanel list = column();
         private Sort sort = Sort.RARITY;
         private String filter = "";
         private int buildToken;
+        /** How many matching rows are on screen; grows by ROW_PAGE with each "Show more". */
+        private int shownLimit = ROW_PAGE;
+        private boolean initialSourceBuildPending;
 
         /** "Average per kill", "Average per pickpocket"...; null picks one from the page kind. */
         private String averageCaption;
@@ -3321,10 +3505,21 @@ public class ItemInfoPanel extends PluginPanel
 
         DropTable(List<ItemInfoClient.DropSource> rows, boolean itemRows, boolean allowLevelSort, int gen)
         {
+            this(rows, itemRows, allowLevelSort, gen, -1);
+        }
+
+        DropTable(List<ItemInfoClient.DropSource> rows, boolean itemRows, boolean allowLevelSort, int gen, int sourceGen)
+        {
             this.all = rows;
             this.itemRows = itemRows;
             this.allowLevelSort = allowLevelSort;
             this.gen = gen;
+            this.sourceGen = sourceGen;
+            this.initialSourceBuildPending = sourceGen >= 0;
+            if (initialSourceBuildPending)
+            {
+                pendingSourceTables++;
+            }
         }
 
         JComponent build()
@@ -3339,7 +3534,7 @@ public class ItemInfoPanel extends PluginPanel
             if (all.size() > FILTER_THRESHOLD)
             {
                 FilterField field = new FilterField(itemRows ? "Filter items..." : "Filter sources...");
-                javax.swing.Timer debounce = new javax.swing.Timer(140, e -> rebuild());
+                javax.swing.Timer debounce = new javax.swing.Timer(140, e -> rebuild(true));
                 debounce.setRepeats(false);
                 field.getDocument().addDocumentListener(new DocumentListener()
                 {
@@ -3384,7 +3579,7 @@ public class ItemInfoPanel extends PluginPanel
                             sort = s;
                         }
                     }
-                    rebuild();
+                    rebuild(true);
                 });
 
                 JPanel tools = row(6);
@@ -3394,24 +3589,28 @@ public class ItemInfoPanel extends PluginPanel
                 wrap.add(noStretch(tools));
             }
             wrap.add(list);
-            rebuild();
+            rebuild(false);
             return wrap;
         }
 
-        private void rebuild()
+        private void rebuild(boolean preserveScroll)
         {
             final int token = ++buildToken;
-            // Re-sorting or filtering empties the list for a moment, which would pull the page
-            // to the bottom. Put the scroll position back once the new rows are in.
-            final int keep = scroll.getVerticalScrollBar().getValue();
-            SwingUtilities.invokeLater(() -> SwingUtilities.invokeLater(() ->
-                    scroll.getVerticalScrollBar().setValue(keep)));
+            final String query = filter;
+            if (preserveScroll)
+            {
+                // Re-sorting or filtering empties the list for a moment, which would pull the page
+                // to the bottom. Put the scroll position back once the new rows are in.
+                final int keep = scroll.getVerticalScrollBar().getValue();
+                SwingUtilities.invokeLater(() -> SwingUtilities.invokeLater(() ->
+                        scroll.getVerticalScrollBar().setValue(keep)));
+            }
             list.removeAll();
 
             List<ItemInfoClient.DropSource> rows = new ArrayList<>();
             for (ItemInfoClient.DropSource d : all)
             {
-                if (filter.isEmpty() || (d.source != null && d.source.toLowerCase(Locale.ROOT).contains(filter)))
+                if (query.isEmpty() || (d.source != null && d.source.toLowerCase(Locale.ROOT).contains(query)))
                 {
                     rows.add(d);
                 }
@@ -3445,25 +3644,29 @@ public class ItemInfoPanel extends PluginPanel
 
             if (rows.isEmpty())
             {
-                JLabel none = label("Nothing matches \"" + filter + "\"", regular(), TEXT_DIM);
+                JLabel none = label("Nothing matches \"" + query + "\"", regular(), TEXT_DIM);
                 none.setBorder(BorderFactory.createEmptyBorder(6, 4, 6, 4));
                 list.add(none);
                 list.revalidate();
                 list.repaint();
+                finishInitialSourceBuild();
                 return;
             }
 
-            // Build rows in chunks so a 500-row table never freezes the client.
+            shownLimit = ROW_PAGE;
             appendChunk(rows, 0, token);
         }
 
         private void appendChunk(List<ItemInfoClient.DropSource> rows, int start, int token)
         {
-            if (token != buildToken || gen != pageGeneration)
+            if (token != buildToken || gen != pageGeneration
+                    || sourceGen >= 0 && sourceGen != sourceBuildGeneration)
             {
                 return;
             }
-            int end = Math.min(rows.size(), start + ROW_CHUNK);
+            // Add rows in bounded EDT batches so painting and input can run between them.
+            int stop = Math.min(rows.size(), shownLimit);
+            int end = Math.min(stop, start + ROW_CHUNK);
             for (int i = start; i < end; i++)
             {
                 ItemInfoClient.DropSource d = rows.get(i);
@@ -3480,11 +3683,41 @@ public class ItemInfoPanel extends PluginPanel
                 list.add(dropRow(d, itemRows, false));
                 list.add(vgap(4));
             }
+            if (end < stop)
+            {
+                list.revalidate();
+                list.repaint();
+                SwingUtilities.invokeLater(() -> appendChunk(rows, end, token));
+                return;
+            }
+            if (stop < rows.size())
+            {
+                // Only a page of rows is ever on screen; the rest wait behind this button.
+                int left = rows.size() - stop;
+                JComponent[] more = new JComponent[1];
+                more[0] = moreButton("Show " + Math.min(ROW_PAGE, left) + " more (" + left + " left)", () ->
+                {
+                    if (token != buildToken)
+                    {
+                        return;
+                    }
+                    list.remove(more[0]);
+                    shownLimit += ROW_PAGE;
+                    appendChunk(rows, stop, token);
+                });
+                list.add(more[0]);
+            }
             list.revalidate();
             list.repaint();
-            if (end < rows.size())
+            finishInitialSourceBuild();
+        }
+
+        private void finishInitialSourceBuild()
+        {
+            if (initialSourceBuildPending)
             {
-                SwingUtilities.invokeLater(() -> appendChunk(rows, end, token));
+                initialSourceBuildPending = false;
+                sourceTableBuildComplete(sourceGen);
             }
         }
     }
@@ -4627,6 +4860,24 @@ public class ItemInfoPanel extends PluginPanel
         return wrap;
     }
 
+    private JComponent moreButton(String text, Runnable onClick)
+    {
+        RoundedPanel b = new RoundedPanel(new BorderLayout(), SURFACE, BORDER, RADIUS).stone(false);
+        b.setBorder(BorderFactory.createEmptyBorder(7, 8, 7, 8));
+        FitText l = new FitText(text, null, bold(), ORANGE).center();
+        b.add(l, BorderLayout.CENTER);
+        interactive(b, () ->
+        {
+            b.setFill(SURFACE_HOVER);
+            l.setColor(LINK_HOVER);
+        }, () ->
+        {
+            b.setFill(SURFACE);
+            l.setColor(ORANGE);
+        }, onClick);
+        return noStretch(b);
+    }
+
     private JComponent linkButton(String text, String url)
     {
         RoundedPanel b = new RoundedPanel(new BorderLayout(5, 0), SURFACE, BORDER, RADIUS).stone(false);
@@ -5038,7 +5289,9 @@ public class ItemInfoPanel extends PluginPanel
     /** Call after {@link QuickWikiUi#applyTheme}: rebuilds the home screen and repaints. */
     public void themeChanged()
     {
+        JPanel previousHome = homeView;
         homeView = null;
+        removeBodyView(previousHome);
         setBackground(BG);
         body.setBackground(BG);
         scroll.getViewport().setBackground(BG);
@@ -5055,6 +5308,7 @@ public class ItemInfoPanel extends PluginPanel
     public void setPluginIcon(BufferedImage image)
     {
         this.pluginIcon = image;
+        removeBodyView(homeView);
         this.homeView = null;
     }
 
